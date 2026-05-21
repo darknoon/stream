@@ -57,7 +57,7 @@ export type JSONScannerOptions = {
  * Creates a JSON scanner on the given text.
  * Whitespaces and comments are ignored.
  */
-export function scanJSON(options: JSONScannerOptions = {}) {
+export function createJSONScannerFactory(options: JSONScannerOptions = {}) {
   const emitPartialStrings = options.emitPartialStrings === true;
 
   function* scanString(
@@ -285,7 +285,7 @@ export function scanJSON(options: JSONScannerOptions = {}) {
     };
   }
 
-  return fromStringGenerator(function* (options) {
+  return function* (options: StringGeneratorFactoryOptions) {
     const { peek, next, substring, pos, retainFrom } = options;
     function peekCharCode(): number {
       const code = peek();
@@ -456,7 +456,15 @@ export function scanJSON(options: JSONScannerOptions = {}) {
         }
       }
     }
-  });
+  };
+}
+
+/**
+ * Creates a JSON scanner stream on the given text.
+ * Whitespaces and comments are ignored.
+ */
+export function scanJSON(options: JSONScannerOptions = {}) {
+  return fromStringGenerator(createJSONScannerFactory(options));
 }
 
 function isUnknownContentCharacter(code: CharacterCodes) {

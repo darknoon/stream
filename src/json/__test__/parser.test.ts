@@ -1,7 +1,8 @@
 import { test, describe, expect } from "vitest";
 
 import { arrayStream, collect, takeLast } from "../..";
-import { jsonToJSObject, parseJSON } from "../json";
+import { createIncrementalJSONParser, jsonToJSObject, parseJSON } from "../json";
+import type { JSONParserOutput } from "../json";
 
 async function collectEvents(chunks: string[]) {
   return await collect(arrayStream(chunks).pipeThrough(parseJSON()));
@@ -41,6 +42,72 @@ async function assertInvalidParse(input: string, expectedPartial: unknown) {
 }
 
 describe("parse", () => {
+  function pushJSON(parser: ReturnType<typeof createIncrementalJSONParser>, chunk: string) {
+    const events: JSONParserOutput[] = [];
+    parser.push(chunk, (event) => events.push(event));
+    return events;
+  }
+
+  function closeJSON(parser: ReturnType<typeof createIncrementalJSONParser>) {
+    const events: JSONParserOutput[] = [];
+    parser.close((event) => events.push(event));
+    return events;
+  }
+
+  test("incremental parser push returns events produced by each chunk", () => {
+    const parser = createIncrementalJSONParser({ emitPartialStrings: true });
+
+    expect(pushJSON(parser, '{"todos":[{"content":"wri')).toStrictEqual([
+      { type: "onObjectBegin", path: [] },
+      { type: "onObjectProperty", name: "todos", path: [] },
+      { type: "onArrayBegin", path: ["todos"] },
+      { type: "onObjectBegin", path: ["todos", 0] },
+      { type: "onObjectProperty", name: "content", path: ["todos", 0] },
+      {
+        type: "onPartialLiteralValue",
+        value: "wri",
+        path: ["todos", 0, "content"],
+      },
+    ]);
+
+    expect(pushJSON(parser, 'te test"}]}')).toStrictEqual([
+      {
+        type: "onLiteralValue",
+        value: "write test",
+        path: ["todos", 0, "content"],
+      },
+      { type: "onObjectEnd", path: ["todos", 0] },
+      { type: "onArrayEnd", path: ["todos", 0] },
+    ]);
+
+    expect(closeJSON(parser)).toStrictEqual([
+      { type: "onObjectEnd", path: [] },
+    ]);
+  });
+
+  test("incremental parser prevents reentrant pushes", () => {
+    const parser = createIncrementalJSONParser({ emitPartialStrings: true });
+    expect(() => {
+      parser.push('{"name":"str', () => {
+        parser.push('eam"}', () => {});
+      });
+    }).toThrow(
+      "Previous parser output must be consumed before pushing more input",
+    );
+
+    const parser2 = createIncrementalJSONParser({ emitPartialStrings: true });
+    expect(pushJSON(parser2, '{"name":"str')).toStrictEqual([
+      { type: "onObjectBegin", path: [] },
+      { type: "onObjectProperty", name: "name", path: [] },
+      { type: "onPartialLiteralValue", value: "str", path: ["name"] },
+    ]);
+
+    expect(pushJSON(parser2, 'eam"}')).toStrictEqual([
+      { type: "onLiteralValue", value: "stream", path: ["name"] },
+    ]);
+    expect(closeJSON(parser2)).toStrictEqual([{ type: "onObjectEnd", path: [] }]);
+  });
+
   test("partial string literals", async () => {
     expect(await collectPartialEvents(['{"name":"str', 'eam"}'])).toStrictEqual([
       { type: "onObjectBegin", path: [] },

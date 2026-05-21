@@ -24,6 +24,11 @@ export type GeneratorFactoryOptions<T0> = {
   pos: () => number;
 };
 
+export type GeneratorDriver<TInput, TOutput> = {
+  push: (chunk: TInput, emit: (event: TOutput) => void) => void;
+  close: (emit: (event: TOutput) => void) => void;
+};
+
 function isNextSignal<T>(value: T | NextSignal | undefined): value is NextSignal {
   return value !== null && value !== undefined && typeof value === "object" && "next" in value;
 }
@@ -42,8 +47,24 @@ function isNeedMoreTokensSignal<T>(
 export function fromGenerator<T0, T1>(
   factory: (options: GeneratorFactoryOptions<T0>) => GeneratorWithNext<T1>,
 ): TransformStream<T0, T1> {
+  const driver = createGeneratorDriver(factory);
+
+  return new TransformStream<T0, T1>({
+    transform(chunk, controller) {
+      driver.push(chunk, (event) => controller.enqueue(event));
+    },
+    flush(controller) {
+      driver.close((event) => controller.enqueue(event));
+    },
+  });
+}
+
+export function createGeneratorDriver<T0, T1>(
+  factory: (options: GeneratorFactoryOptions<T0>) => GeneratorWithNext<T1>,
+): GeneratorDriver<T0, T1> {
   let tokens: T0[] = [];
   let closed = false;
+  let active = false;
   let idx = 0;
   let base = 0;
 
@@ -89,9 +110,7 @@ export function fromGenerator<T0, T1>(
     pos,
   });
 
-  function runGeneratorUntilNeedingMoreTokens(
-    controller: TransformStreamDefaultController<T1>,
-  ) {
+  function runGeneratorUntilNeedingMoreTokens(emit: (event: T1) => void) {
     if (idx === base && tokens.length === 0) {
       return;
     }
@@ -117,24 +136,45 @@ export function fromGenerator<T0, T1>(
           return;
         }
       } else {
-        controller.enqueue(value as T1);
+        emit(value as T1);
       }
     }
   }
 
-  return new TransformStream<T0, T1>({
-    start(controller) {
-      runGeneratorUntilNeedingMoreTokens(controller);
-    },
-    transform(chunk, controller) {
+  function assertCanDrain() {
+    if (active) {
+      throw new Error("Previous parser output must be consumed before pushing more input");
+    }
+  }
+
+  return {
+    push(chunk, emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
       tokens.push(chunk);
-      runGeneratorUntilNeedingMoreTokens(controller);
+      active = true;
+      try {
+        runGeneratorUntilNeedingMoreTokens(emit);
+      } finally {
+        active = false;
+      }
     },
-    async flush(controller) {
+    close(emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
       closed = true;
-      runGeneratorUntilNeedingMoreTokens(controller);
+      active = true;
+      try {
+        runGeneratorUntilNeedingMoreTokens(emit);
+      } finally {
+        active = false;
+      }
     },
-  });
+  };
 }
 
 export type StringGeneratorFactoryOptions = {
@@ -152,8 +192,24 @@ export type StringGeneratorFactoryOptions = {
 export function fromStringGenerator<T1>(
   factory: (options: StringGeneratorFactoryOptions) => GeneratorWithNext<T1>,
 ): TransformStream<string, T1> {
+  const driver = createStringGeneratorDriver(factory);
+
+  return new TransformStream<string, T1>({
+    transform(chunk, controller) {
+      driver.push(chunk, (event) => controller.enqueue(event));
+    },
+    flush(controller) {
+      driver.close((event) => controller.enqueue(event));
+    },
+  });
+}
+
+export function createStringGeneratorDriver<T1>(
+  factory: (options: StringGeneratorFactoryOptions) => GeneratorWithNext<T1>,
+): GeneratorDriver<string, T1> {
   let tokens = "";
   let closed = false;
+  let active = false;
   let idx = 0;
   let base = 0;
   let retainedFrom = 0;
@@ -230,9 +286,7 @@ export function fromStringGenerator<T1>(
     isClosed: () => closed,
   });
 
-  function runGeneratorUntilNeedingMoreTokens(
-    controller: TransformStreamDefaultController<T1>,
-  ) {
+  function runGeneratorUntilNeedingMoreTokens(emit: (event: T1) => void) {
     if (idx === base && tokens.length === 0) {
       return;
     }
@@ -261,23 +315,45 @@ export function fromStringGenerator<T1>(
           return;
         }
       } else {
-        controller.enqueue(value as T1);
+        emit(value as T1);
       }
     }
   }
 
-  return new TransformStream<string, T1>({
-    start(controller) {
-      retainedFrom = idx;
-      runGeneratorUntilNeedingMoreTokens(controller);
-    },
-    transform(chunk, controller) {
+  retainedFrom = idx;
+
+  function assertCanDrain() {
+    if (active) {
+      throw new Error("Previous parser output must be consumed before pushing more input");
+    }
+  }
+
+  return {
+    push(chunk, emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
       tokens += chunk;
-      runGeneratorUntilNeedingMoreTokens(controller);
+      active = true;
+      try {
+        runGeneratorUntilNeedingMoreTokens(emit);
+      } finally {
+        active = false;
+      }
     },
-    async flush(controller) {
+    close(emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
       closed = true;
-      runGeneratorUntilNeedingMoreTokens(controller);
+      active = true;
+      try {
+        runGeneratorUntilNeedingMoreTokens(emit);
+      } finally {
+        active = false;
+      }
     },
-  });
+  };
 }

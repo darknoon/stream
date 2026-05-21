@@ -38,6 +38,7 @@
     "build": "tsdown",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "bench:jsonl": "pnpm run build && node scripts/bench-jsonl.mjs",
     "bench:geojson": "pnpm run build && node scripts/bench-geojson.mjs",
     "bench:xml": "pnpm run build && node scripts/bench-xml.mjs",
     "docs": "node scripts/build-docs.mjs",

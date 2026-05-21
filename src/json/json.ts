@@ -1,7 +1,15 @@
 import { reduce } from "..";
 
-import { parseJSONFromScanner, type ParseOutput } from "./parser";
-import { scanJSON } from "./scanner";
+import {
+  createGeneratorDriver,
+  createStringGeneratorDriver,
+} from "../util/generators";
+import {
+  createJSONParserFactory,
+  parseJSONFromScanner,
+  type ParseOutput,
+} from "./parser";
+import { createJSONScannerFactory, scanJSON, type ScanOutput } from "./scanner";
 
 export type JSONParserOutput = ParseOutput;
 
@@ -9,6 +17,59 @@ export type JSONParserOptions = {
   /** Emit onPartialLiteralValue events for unterminated string literals at chunk boundaries. */
   emitPartialStrings?: boolean;
 };
+
+export type IncrementalJSONParser = {
+  push: (chunk: string, emit: (event: JSONParserOutput) => void) => void;
+  close: (emit: (event: JSONParserOutput) => void) => void;
+};
+
+export function createIncrementalJSONParser(
+  options: JSONParserOptions = {},
+): IncrementalJSONParser {
+  const scanner = createStringGeneratorDriver(createJSONScannerFactory(options));
+  const parser = createGeneratorDriver(createJSONParserFactory());
+  let active = false;
+  let closed = false;
+
+  function assertCanDrain() {
+    if (active) {
+      throw new Error("Previous parser output must be consumed before pushing more input");
+    }
+  }
+
+  function parseScannerOutput(token: ScanOutput, emit: (event: JSONParserOutput) => void) {
+    parser.push(token, emit);
+  }
+
+  return {
+    push(chunk, emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
+      active = true;
+      try {
+        scanner.push(chunk, (token) => parseScannerOutput(token, emit));
+      } finally {
+        active = false;
+      }
+    },
+    close(emit) {
+      if (closed) {
+        throw new Error("Parser is closed");
+      }
+      assertCanDrain();
+      closed = true;
+      active = true;
+      try {
+        scanner.close((token) => parseScannerOutput(token, emit));
+        parser.close(emit);
+      } finally {
+        active = false;
+      }
+    },
+  };
+}
 
 export function parseJSON(
   options: JSONParserOptions = {},

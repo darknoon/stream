@@ -111,10 +111,9 @@ function matchesToken(
 /**
  * Parses the given text and invokes the visitor functions for each object, array and literal reached.
  */
-export function parseJSONFromScanner(): TransformStream<
-  ScanOutput,
-  ParseOutput
-> {
+export function createJSONParserFactory(): (
+  options: GeneratorFactoryOptions<ScanOutput>,
+) => GeneratorWithNext<ParseOutput> {
   // Important: Only pass copies of this to visitor functions to prevent accidental modification, and
   // to not affect visitor functions which stored a reference to a previous JSONPath
   const _jsonPath: JSONPath = [];
@@ -445,7 +444,7 @@ export function parseJSONFromScanner(): TransformStream<
     }
   }
 
-  return fromGenerator(function* (options) {
+  return function* (options: GeneratorFactoryOptions<ScanOutput>) {
     const { peek, next } = options;
     while (true) {
       const token = peek();
@@ -500,5 +499,15 @@ export function parseJSONFromScanner(): TransformStream<
         return;
       }
     }
-  });
+  };
+}
+
+/**
+ * Parses JSON scanner tokens and emits visitor events for each object, array and literal reached.
+ */
+export function parseJSONFromScanner(): TransformStream<
+  ScanOutput,
+  ParseOutput
+> {
+  return fromGenerator(createJSONParserFactory());
 }
