@@ -11,6 +11,7 @@
 
 import { createWriteStream, readFileSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline/promises";
 
 import { createIncrementalJSONParser } from "../dist/index.js";
 
@@ -19,6 +20,8 @@ function parseArgs(argv) {
   let filePath = process.env.JSONL_BENCH_FILE;
   let stateOutputPath = process.env.JSONL_STATE_OUT;
   let statesOutputPath = process.env.JSONL_STATES_OUT;
+  let playback = process.env.JSONL_PLAYBACK === "1";
+  let playbackLimit = Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -30,21 +33,33 @@ function parseArgs(argv) {
       statesOutputPath = args[++i];
       continue;
     }
+    if (arg === "--playback") {
+      playback = true;
+      continue;
+    }
+    if (arg === "--playback-limit") {
+      playbackLimit = Number(args[++i]);
+      continue;
+    }
     if (!filePath) {
       filePath = arg;
     }
   }
 
-  return { filePath, stateOutputPath, statesOutputPath };
+  return { filePath, stateOutputPath, statesOutputPath, playback, playbackLimit };
 }
 
-const { filePath, stateOutputPath, statesOutputPath } = parseArgs(
-  process.argv.slice(2),
-);
+const {
+  filePath,
+  stateOutputPath,
+  statesOutputPath,
+  playback,
+  playbackLimit,
+} = parseArgs(process.argv.slice(2));
 
 if (!filePath) {
   console.error(
-    "Usage: pnpm run bench:jsonl -- /path/to/transcript.jsonl [--write-state /path/to/state.json] [--write-states /path/to/states.jsonl]",
+    "Usage: pnpm run bench:jsonl -- /path/to/transcript.jsonl [--playback] [--playback-limit N] [--write-state /path/to/state.json] [--write-states /path/to/states.jsonl]",
   );
   process.exit(1);
 }
@@ -261,6 +276,115 @@ function summarizeActive(active) {
   };
 }
 
+function truncate(value, max = 1_200) {
+  if (value.length <= max) return value;
+  return `${value.slice(0, max)}\n... (${value.length - max} more chars)`;
+}
+
+function stringifyCompact(value, max = 2_400) {
+  return truncate(JSON.stringify(value, null, 2), max);
+}
+
+function describeRecord(record) {
+  if (record.type !== "stream_event") {
+    return {
+      type: record.type,
+      role: record.message?.role,
+      contentTypes: Array.isArray(record.message?.content)
+        ? record.message.content.map((block) => block?.type ?? null)
+        : undefined,
+    };
+  }
+
+  const event = record.event;
+  const description = {
+    type: record.type,
+    event: event?.type,
+    index: event?.index,
+  };
+
+  if (event?.type === "content_block_start") {
+    description.contentBlockType = event.content_block?.type;
+    description.name = event.content_block?.name;
+    description.id = event.content_block?.id;
+  } else if (event?.type === "content_block_delta") {
+    description.delta = event.delta?.type;
+    if (event.delta?.type === "input_json_delta") {
+      description.partialJsonLength = event.delta.partial_json.length;
+      description.partialJson = truncate(event.delta.partial_json, 300);
+    } else if (event.delta?.type === "thinking_delta") {
+      description.thinking = truncate(event.delta.thinking, 300);
+    } else if (event.delta?.type === "text_delta") {
+      description.text = truncate(event.delta.text, 300);
+    }
+  }
+
+  return description;
+}
+
+function renderBlock(block, index) {
+  if (!block) return [`[${index}] <empty>`];
+
+  if (block.type === "thinking") {
+    return [
+      `[${index}] thinking (${block.thinking.length} chars)`,
+      truncate(block.thinking, 1_000),
+      block.signature ? `signature: ${truncate(block.signature, 120)}` : null,
+    ].filter(Boolean);
+  }
+
+  if (block.type === "text") {
+    return [
+      `[${index}] text (${block.text.length} chars)`,
+      truncate(block.text, 1_000),
+    ];
+  }
+
+  if (block.type === "tool_use") {
+    return [
+      `[${index}] tool_use ${block.name} ${block.id}`,
+      "input:",
+      stringifyCompact(block.input, 2_400),
+    ];
+  }
+
+  return [`[${index}] ${block.type}`, stringifyCompact(block, 1_200)];
+}
+
+function renderActive(active) {
+  if (!active) return "<no active message>";
+
+  const lines = [
+    `role: ${active.role ?? "<unknown>"}`,
+    `content blocks: ${active.content.length}`,
+  ];
+
+  active.content.forEach((block, index) => {
+    lines.push("", ...renderBlock(block, index));
+  });
+
+  return lines.join("\n");
+}
+
+async function showPlaybackFrame({ frame, lineNumber, record, state, reader }) {
+  if (process.stdout.isTTY) {
+    process.stdout.write("\x1b[2J\x1b[H");
+  }
+  console.log(`Frame ${frame} | transcript line ${lineNumber}`);
+  console.log("\nCurrent event:");
+  console.log(stringifyCompact(describeRecord(record), 2_000));
+  console.log("\nActive message:");
+  console.log(renderActive(state.active));
+  console.log(`\nHistory messages: ${state.history.length}`);
+
+  if (process.stdin.isTTY) {
+    const answer = await reader.question("\nEnter: next frame | q: quit ");
+    if (answer.trim().toLowerCase() === "q") return false;
+  }
+
+  return true;
+}
+
 const text = readFileSync(filePath, "utf8");
 const lines = text.split(/\r?\n/).filter((line) => line.length > 0);
 
@@ -280,12 +404,17 @@ let maxHistory = 0;
 let maxActiveBlocks = 0;
 let invalidLines = 0;
 let statesWritten = 0;
+let playbackFrames = 0;
 
 const reduceTranscriptState = createTranscriptReducer(metrics);
 const statesWriter = statesOutputPath ? createWriteStream(statesOutputPath) : null;
+const playbackReader =
+  playback && process.stdin.isTTY
+    ? createInterface({ input: process.stdin, output: process.stdout })
+    : null;
 const start = performance.now();
 
-for (const line of lines) {
+for (const [lineIndex, line] of lines.entries()) {
   let record;
   try {
     record = JSON.parse(line);
@@ -308,9 +437,24 @@ for (const line of lines) {
   maxActiveBlocks = Math.max(maxActiveBlocks, state.active?.content.length ?? 0);
   await writeJSONLine(statesWriter, state);
   if (statesWriter) statesWritten++;
+
+  if (playback && state !== previous) {
+    playbackFrames++;
+    const shouldContinue = await showPlaybackFrame({
+      frame: playbackFrames,
+      lineNumber: lineIndex + 1,
+      record,
+      state,
+      reader: playbackReader,
+    });
+    if (!shouldContinue || playbackFrames >= playbackLimit) {
+      break;
+    }
+  }
 }
 
 await closeWriter(statesWriter);
+playbackReader?.close();
 
 const elapsed = performance.now() - start;
 if (stateOutputPath) {
@@ -338,6 +482,7 @@ console.log(
       stateOutputPath: stateOutputPath ?? null,
       statesOutputPath: statesOutputPath ?? null,
       statesWritten,
+      playbackFrames,
     },
     null,
     2,
